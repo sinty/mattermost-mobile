@@ -6,6 +6,10 @@
             <certificates src="system" />
             <!-- Additionally trust user added CAs -->
             <certificates src="user" />
+            <!-- Russian national CA (https://www.gosuslugi.ru/crt). Some servers omit the issuer. -->
+            <certificates src="@raw/russian_trusted_root_ca" />
+            <certificates src="@raw/russian_trusted_sub_ca" />
+            <certificates src="@raw/russian_trusted_sub_ca_2024" />
         </trust-anchors>
     </base-config>
 </network-security-config>

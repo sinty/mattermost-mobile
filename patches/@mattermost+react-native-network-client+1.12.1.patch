@@ -1,0 +1,35 @@
+diff --git a/node_modules/@mattermost/react-native-network-client/android/src/main/java/com/mattermost/networkclient/helpers/TrustManagerHelper.kt b/node_modules/@mattermost/react-native-network-client/android/src/main/java/com/mattermost/networkclient/helpers/TrustManagerHelper.kt
+--- a/node_modules/@mattermost/react-native-network-client/android/src/main/java/com/mattermost/networkclient/helpers/TrustManagerHelper.kt
++++ b/node_modules/@mattermost/react-native-network-client/android/src/main/java/com/mattermost/networkclient/helpers/TrustManagerHelper.kt
+@@ -1,6 +1,5 @@
+ package com.mattermost.networkclient.helpers
+ 
+-import android.os.Build
+ import java.security.KeyStore
+ import javax.net.ssl.KeyManager
+ import javax.net.ssl.KeyManagerFactory
+@@ -10,22 +9,14 @@
+ object TrustManagerHelper {
+ 
+     /**
+-     * Builds an X509TrustManager that trusts both system and user-installed root CAs (#9337).
+-     * AndroidCAStore on API 24+ includes certificates installed via Settings → Security →
+-     * Install certificate (e.g. corporate CAs deployed by MDM).
++     * Use the app network security config for system, user and bundled CAs.
+      */
+     fun buildTrustManager(): X509TrustManager {
+         val trustManagerFactory = TrustManagerFactory.getInstance(
+             TrustManagerFactory.getDefaultAlgorithm()
+         )
+ 
+-        // AndroidCAStore on API 24+ includes both system and user-installed CAs.
+-        val keyStore = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+-            KeyStore.getInstance("AndroidCAStore").apply { load(null) }
+-        } else {
+-            null
+-        }
+-        trustManagerFactory.init(keyStore)
++        trustManagerFactory.init(null as KeyStore?)
+ 
+         return trustManagerFactory.trustManagers
+             .filterIsInstance<X509TrustManager>()
