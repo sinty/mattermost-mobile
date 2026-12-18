@@ -103,7 +103,7 @@ export const observeUnreadsAndMentions = (database: Database, {
                 let unreads = false;
                 let mentions = 0;
                 for (const thread of threads) {
-                    unreads = unreads || Boolean(thread.unreadReplies);
+                    unreads = unreads || Boolean(thread.unreadReplies || thread.unreadMentions);
                     mentions += thread.unreadMentions;
                 }
 
@@ -165,6 +165,15 @@ export const prepareThreadsFromReceivedPosts = async (operator: ServerDataOperat
     return models;
 };
 
+// A mention on a thread's root can be unread before the first reply.
+// Keep the list, team badge and read reconciliation on the same predicate.
+const unreadThread = () => Q.or(
+    Q.where('unread_replies', Q.gt(0)),
+    Q.where('unread_mentions', Q.gt(0)),
+);
+
+const visibleThread = () => Q.or(Q.where('reply_count', Q.gt(0)), unreadThread());
+
 type QueryThreadsInTeamOptions = {
     onlyUnreads?: boolean;
     hasReplies?: boolean;
@@ -189,12 +198,10 @@ export const queryThreadsInTeam = (database: Database, teamId: string, {
         query.push(Q.where('is_following', true));
     }
 
-    if (hasReplies) {
-        query.push(Q.where('reply_count', Q.gt(0)));
-    }
-
     if (onlyUnreads) {
-        query.push(Q.where('unread_replies', Q.gt(0)));
+        query.push(unreadThread());
+    } else if (hasReplies) {
+        query.push(visibleThread());
     }
 
     if (sort) {
@@ -246,7 +253,7 @@ export const queryThreads = (database: Database, {
 }: QueryThreadsOptions): Query<ThreadModel> => {
     const query: Q.Clause[] = [
         Q.where('is_following', true),
-        Q.where('reply_count', Q.gt(0)),
+        onlyUnreads ? unreadThread() : visibleThread(),
     ];
 
     // Only get threads from available channel
@@ -276,10 +283,6 @@ export const queryThreads = (database: Database, {
         Q.experimentalNestedJoin(POST, CHANNEL),
         Q.on(POST, Q.on(CHANNEL, Q.and(...channelCondition))),
     );
-
-    if (onlyUnreads) {
-        query.push(Q.where('unread_replies', Q.gt(0)));
-    }
 
     return database.get<ThreadModel>(THREAD).query(...query);
 };

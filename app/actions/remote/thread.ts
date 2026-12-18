@@ -375,7 +375,7 @@ async function checkMissingUnreads(serverUrl: string, teamId: string, received: 
     const missing = local.filter((row) => !returned.has(row.id));
     const confirmed: ConfirmedRead[] = [];
     if (!excludeDirect) {
-        logDebug('Thread sync: local unread, received unread, missing', local.length, received.filter((t) => t.unread_replies > 0).length, missing.length);
+        logDebug('Thread sync: local unread, received unread, missing', local.length, received.filter((t) => t.unread_replies > 0 || t.unread_mentions > 0).length, missing.length);
     }
     if (!missing.length) {
         return confirmed;

@@ -1,8 +1,9 @@
 // Copyright (c) 2015-present Mattermost, Inc. All Rights Reserved.
 // See LICENSE.txt for license information.
 
+import {ActionType} from '@constants';
 import DatabaseManager from '@database/manager';
-import {getThreadById, prepareThreadsFromReceivedPosts} from '@queries/servers/thread';
+import {getThreadById, prepareThreadsFromReceivedPosts, queryThreads, queryThreadsInTeam} from '@queries/servers/thread';
 import TestHelper from '@test/test_helper';
 
 import type ServerDataOperator from '@database/operator/server_data_operator';
@@ -11,6 +12,53 @@ import type {Database} from '@nozbe/watermelondb';
 const serverUrl = 'baseHandler.test.com';
 const teamId = 'team-id-1';
 const channelId = 'channel-id-1';
+
+describe('thread list and badge visibility', () => {
+    beforeEach(async () => {
+        await DatabaseManager.init([serverUrl]);
+    });
+
+    afterEach(async () => {
+        await DatabaseManager.destroyServerDatabase(serverUrl);
+    });
+
+    it.each([
+        {replies: 0, unreadReplies: 0, mentions: 2, following: true, visible: true, unread: true},
+        {replies: 1, unreadReplies: 0, mentions: 1, following: true, visible: true, unread: true},
+        {replies: 1, unreadReplies: 1, mentions: 0, following: true, visible: true, unread: true},
+        {replies: 1, unreadReplies: 0, mentions: 0, following: true, visible: true, unread: false},
+        {replies: 0, unreadReplies: 0, mentions: 0, following: true, visible: false, unread: false},
+        {replies: 0, unreadReplies: 0, mentions: 1, following: false, visible: false, unread: false},
+    ])('replies=$replies unread=$unreadReplies mentions=$mentions following=$following', async ({replies, unreadReplies, mentions, following, visible, unread}) => {
+        const {database, operator} = DatabaseManager.getServerDatabaseAndOperator(serverUrl);
+        const post = TestHelper.fakePost({id: 'root', channel_id: channelId, reply_count: replies});
+        await operator.handleChannel({channels: [TestHelper.fakeChannel({id: channelId, team_id: teamId})], prepareRecordsOnly: false});
+        await operator.handlePosts({actionType: ActionType.POSTS.RECEIVED_IN_CHANNEL, order: [post.id], posts: [post], prepareRecordsOnly: false});
+        await operator.handleThreads({
+            teamId,
+            prepareRecordsOnly: false,
+            threads: [{
+                id: post.id,
+                post,
+                reply_count: replies,
+                last_reply_at: post.create_at,
+                last_viewed_at: 0,
+                is_following: following,
+                unread_replies: unreadReplies,
+                unread_mentions: mentions,
+                delete_at: 0,
+                lastFetchedAt: 0,
+                participants: [],
+            }],
+        });
+
+        const options = {hasReplies: true, isFollowing: true};
+        expect(await queryThreadsInTeam(database, teamId, options).fetchIds()).toEqual(visible ? [post.id] : []);
+        expect(await queryThreadsInTeam(database, teamId, {...options, onlyUnreads: true}).fetchIds()).toEqual(unread ? [post.id] : []);
+        expect(await queryThreads(database, {teamId, onlyUnreads: true}).fetchIds()).toEqual(unread ? [post.id] : []);
+        expect(await queryThreads(database, {teamId: 'other-team', onlyUnreads: true}).fetchIds()).toEqual([]);
+    });
+});
 
 describe('prepareThreadsFromReceivedPosts', () => {
     let database: Database;
