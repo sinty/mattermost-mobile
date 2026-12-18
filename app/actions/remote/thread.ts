@@ -1,6 +1,8 @@
 // Copyright (c) 2015-present Mattermost, Inc. All Rights Reserved.
 // See LICENSE.txt for license information.
 
+import {chunk} from 'lodash';
+
 import {markTeamThreadsAsRead, markThreadAsViewed, processReceivedThreads, switchToThread, updateTeamThreadsSync, updateThread} from '@actions/local/thread';
 import {fetchPostThread} from '@actions/remote/post';
 import {General} from '@constants';
@@ -10,8 +12,8 @@ import PushNotifications from '@init/push_notifications';
 import AppsManager from '@managers/apps_manager';
 import NetworkManager from '@managers/network_manager';
 import {getPostById} from '@queries/servers/post';
-import {getConfigValue, getCurrentChannelId, getCurrentTeamId} from '@queries/servers/system';
-import {getIsCRTEnabled, getThreadById, getTeamThreadsSyncData} from '@queries/servers/thread';
+import {getConfigValue, getCurrentChannelId, getCurrentTeamId, getCurrentUserId} from '@queries/servers/system';
+import {getIsCRTEnabled, getThreadById, getTeamThreadsSyncData, queryThreads} from '@queries/servers/thread';
 import {getCurrentUser} from '@queries/servers/user';
 import {getFullErrorMessage} from '@utils/errors';
 import {deleteDownloadedFiles} from '@utils/file';
@@ -25,6 +27,7 @@ import {forceLogoutIfNecessary} from './session';
 import type {Client} from '@client/rest';
 import type Model from '@nozbe/watermelondb/Model';
 import type {RevokedFile} from '@typings/database/database';
+import type ThreadModel from '@typings/database/models/servers/thread';
 
 type FetchThreadsOptions = {
     before?: string;
@@ -276,7 +279,7 @@ export const fetchThreads = async (
             threadsData.push(...threads);
 
             if (threads.length === perPage && (pages == null || currentPage < pages!)) {
-                const newOptions: FetchThreadsOptions = {perPage, deleted, unread, since};
+                const newOptions: FetchThreadsOptions = {perPage, deleted, unread, since, excludeDirect};
                 if (fetchDirection === Direction.Down) {
                     const last = threads[threads.length - 1];
                     newOptions.before = last.id;
@@ -354,6 +357,51 @@ type SyncThreadOptions = {
     groupLabel?: RequestGroupLabel;
 }
 
+type ConfirmedRead = {
+    row: ThreadModel;
+    lastReplyAt: number;
+    lastViewedAt: number;
+    unreadReplies: number;
+    unreadMentions: number;
+    readAt: number;
+};
+
+// A read on another device can be absent from both the unread list and the
+// incremental results. Absence alone is not proof of a read.
+async function checkMissingUnreads(serverUrl: string, teamId: string, received: Thread[], excludeDirect: boolean) {
+    const {database} = DatabaseManager.getServerDatabaseAndOperator(serverUrl);
+    const local = await queryThreads(database, {teamId, onlyUnreads: true, includeDmGm: !excludeDirect}).fetch();
+    const returned = new Set(received.map((t) => t.id));
+    const missing = local.filter((row) => !returned.has(row.id));
+    const confirmed: ConfirmedRead[] = [];
+    if (!excludeDirect) {
+        logDebug('Thread sync: local unread, received unread, missing', local.length, received.filter((t) => t.unread_replies > 0).length, missing.length);
+    }
+    if (!missing.length) {
+        return confirmed;
+    }
+
+    const client = NetworkManager.getClient(serverUrl);
+    const userId = await getCurrentUserId(database);
+    for (const batch of chunk(missing, 4)) {
+        // A failed lookup leaves that thread alone until the next sync.
+        // eslint-disable-next-line no-await-in-loop
+        await Promise.allSettled(batch.map(async (row) => {
+            const {lastReplyAt, lastViewedAt, unreadReplies, unreadMentions} = row;
+            const remote: Thread = await client.getThread(userId, teamId, row.id, false);
+            if (remote?.id !== row.id || remote.unread_replies !== 0 || remote.unread_mentions !== 0 ||
+                !Number.isFinite(remote.last_viewed_at) || !Number.isFinite(remote.last_reply_at) ||
+                remote.last_viewed_at < Math.max(lastReplyAt, lastViewedAt, remote.last_reply_at)) {
+                return;
+            }
+
+            confirmed.push({row, lastReplyAt, lastViewedAt, unreadReplies, unreadMentions, readAt: remote.last_viewed_at});
+        }));
+    }
+    logDebug('Thread read checks: missing, confirmed', missing.length, confirmed.length);
+    return confirmed;
+}
+
 export const syncTeamThreads = async (
     serverUrl: string,
     teamId: string,
@@ -372,6 +420,7 @@ export const syncTeamThreads = async (
         } as TeamThreadsSync;
 
         const threads: Thread[] = [];
+        let unreadListComplete = true;
 
         /**
          * If Syncing for the first time,
@@ -440,6 +489,7 @@ export const syncTeamThreads = async (
             if (allNewThreads.error) {
                 return {error: allNewThreads.error};
             }
+            unreadListComplete = !allUnreadThreads.error;
             if (allNewThreads.threads?.length) {
                 // As we are syncing, we get all new threads and we will update the "latest" value.
                 const {latestThread} = getThreadsListEdges(allNewThreads.threads);
@@ -455,6 +505,7 @@ export const syncTeamThreads = async (
             }
         }
 
+        const confirmedReads = unreadListComplete ? await checkMissingUnreads(serverUrl, teamId, threads, excludeDirect) : [];
         const models: Model[] = [];
         const revokedFiles: RevokedFile[] = [];
 
@@ -476,18 +527,23 @@ export const syncTeamThreads = async (
                     models.push(...updateModels);
                 }
             }
+        }
 
-            if (!fetchOnly && models?.length) {
-                try {
-                    await operator.batchRecords(models, 'syncTeamThreads', true);
-                    deleteDownloadedFiles(serverUrl, revokedFiles);
-                } catch (err) {
-                    if (__DEV__) {
-                        throw err;
-                    }
-                    return {error: err};
-                }
+        // A WebSocket event or manual unread action may have won the race.
+        for (const {row, lastReplyAt, lastViewedAt, unreadReplies, unreadMentions, readAt} of confirmedReads) {
+            if (!row.isFollowing || row.lastReplyAt !== lastReplyAt || row.lastViewedAt !== lastViewedAt ||
+                row.unreadReplies !== unreadReplies || row.unreadMentions !== unreadMentions) {
+                continue;
             }
+            models.push(row.prepareUpdate((record) => {
+                record.lastViewedAt = readAt;
+                record.unreadReplies = 0;
+                record.unreadMentions = 0;
+            }));
+        }
+        if (!fetchOnly && models.length) {
+            await operator.batchRecords(models, 'syncTeamThreads', true);
+            deleteDownloadedFiles(serverUrl, revokedFiles);
         }
         return {error: false, models, revokedFiles};
     } catch (error) {

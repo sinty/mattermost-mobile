@@ -1,7 +1,7 @@
 // Copyright (c) 2015-present Mattermost, Inc. All Rights Reserved.
 // See LICENSE.txt for license information.
 
-import React, {useCallback, useEffect, useMemo, useState, useRef} from 'react';
+import React, {useCallback, useEffect, useMemo, useState} from 'react';
 import {FlatList, type ListRenderItemInfo, StyleSheet} from 'react-native';
 
 import {loadEarlierThreads, syncTeamThreads} from '@actions/remote/thread';
@@ -54,30 +54,25 @@ const ThreadsList = ({
     const serverUrl = useServerUrl();
     const theme = useTheme();
 
-    const hasFetchedOnce = useRef(false);
     const [isLoading, setIsLoading] = useState(false);
     const [endReached, setEndReached] = useState(false);
     const [isRefreshing, setRefreshing] = useState(false);
 
-    const noThreads = !threads?.length;
     const lastThread = threads?.length > 0 ? threads[threads.length - 1] : null;
 
     useEffect(() => {
-        if (hasFetchedOnce.current || tab !== 'all') {
-            return;
-        }
-
-        // Display loading only when there are no threads
-        if (!noThreads) {
-            setIsLoading(true);
-        }
-        syncTeamThreads(serverUrl, teamId).then(() => {
-            hasFetchedOnce.current = true;
+        // The saved tab can be Unreads, including after a reconnect.
+        let active = true;
+        setIsLoading(true);
+        syncTeamThreads(serverUrl, teamId).finally(() => {
+            if (active) {
+                setIsLoading(false);
+            }
         });
-        if (!noThreads) {
-            setIsLoading(false);
-        }
-    }, [noThreads, serverUrl, tab, teamId]);
+        return () => {
+            active = false;
+        };
+    }, [serverUrl, teamId, tab]);
 
     const listEmptyComponent = useMemo(() => {
         if (isLoading) {

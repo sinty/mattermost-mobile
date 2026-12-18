@@ -171,6 +171,106 @@ describe('thread remote actions', () => {
             expect(result2.models?.length).toBe(1); // 1 team thread sync
         });
 
+        describe('read on another device', () => {
+            const unread = {...thread1, is_following: true, last_reply_at: 20, unread_replies: 2, unread_mentions: 1};
+            const read = {...unread, last_viewed_at: 30, unread_replies: 0, unread_mentions: 0};
+            const response = (rows: Thread[]) => ({threads: rows, total: rows.length, total_unread_mentions: 0, total_unread_threads: 0});
+            const getLocal = () => getThreadById(operator.database, unread.id);
+            const emptyLists = () => jest.mocked(mockClient.getThreads).mockResolvedValueOnce(response([])).mockResolvedValueOnce(response([]));
+
+            beforeEach(async () => {
+                await operator.handleSystem({systems: [{id: SYSTEM_IDENTIFIERS.CURRENT_USER_ID, value: user1.id}], prepareRecordsOnly: false});
+                await operator.handleUsers({users: [user1], prepareRecordsOnly: false});
+                await operator.handleChannel({channels: [TestHelper.fakeChannel({id: channelId, team_id: teamId})], prepareRecordsOnly: false});
+                await operator.handlePosts({actionType: ActionType.POSTS.RECEIVED_IN_CHANNEL, order: [post1.id], posts: [post1], prepareRecordsOnly: false});
+                jest.mocked(mockClient.getThreads).mockResolvedValueOnce(response([unread])).mockResolvedValueOnce(response([unread]));
+                expect((await syncTeamThreads(serverUrl, teamId)).error).toBeFalsy();
+                expect(await getLocal()).toMatchObject({unreadReplies: 2, unreadMentions: 1});
+            });
+
+            it.each([false, true])('clears only confirmed reads when both lists omit the thread (refresh=%s)', async (refresh) => {
+                emptyLists();
+                jest.mocked(mockClient.getThread).mockResolvedValueOnce(read);
+                const result = await syncTeamThreads(serverUrl, teamId, {refresh});
+                expect(result.error).toBeFalsy();
+                expect(mockClient.getThread).toHaveBeenCalledWith(user1.id, teamId, unread.id, false);
+                expect(await getLocal()).toMatchObject({unreadReplies: 0, unreadMentions: 0, lastViewedAt: 30, lastReplyAt: 20, isFollowing: true});
+                expect(mockClient.markThreadAsRead).not.toHaveBeenCalled();
+                expect(mockClient.updateTeamThreadsAsRead).not.toHaveBeenCalled();
+            });
+
+            it('defers the write for callers that batch multiple teams', async () => {
+                emptyLists();
+                jest.mocked(mockClient.getThread).mockResolvedValueOnce(read);
+                const batch = jest.spyOn(operator, 'batchRecords');
+                const result = await syncTeamThreads(serverUrl, teamId, {fetchOnly: true, excludeDirect: true});
+                expect(result.models).toHaveLength(1);
+                expect(batch).not.toHaveBeenCalled();
+                await operator.batchRecords(result.models!, 'test');
+                expect(await getLocal()).toMatchObject({unreadReplies: 0, unreadMentions: 0});
+            });
+
+            it('does not request threads already present in either response', async () => {
+                jest.mocked(mockClient.getThreads).mockResolvedValueOnce(response([unread])).mockResolvedValueOnce(response([]));
+                await syncTeamThreads(serverUrl, teamId);
+                jest.mocked(mockClient.getThreads).mockResolvedValueOnce(response([])).mockResolvedValueOnce(response([read]));
+                await syncTeamThreads(serverUrl, teamId);
+                expect(mockClient.getThread).not.toHaveBeenCalled();
+                expect(await getLocal()).toMatchObject({unreadReplies: 0});
+            });
+
+            it.each([unread, {...read, last_viewed_at: 10}, {...read, unread_mentions: 1}, {...read, id: 'another'}])('preserves unread on conflicting response %#', async (remote) => {
+                emptyLists();
+                jest.mocked(mockClient.getThread).mockResolvedValueOnce(remote);
+                expect((await syncTeamThreads(serverUrl, teamId)).error).toBeFalsy();
+                expect(await getLocal()).toMatchObject({unreadReplies: 2, unreadMentions: 1});
+            });
+
+            it('keeps the unread on lookup failure', async () => {
+                emptyLists();
+                jest.mocked(mockClient.getThread).mockRejectedValueOnce(new Error('offline'));
+                expect((await syncTeamThreads(serverUrl, teamId)).error).toBeFalsy();
+                expect(mockClient.getThread).toHaveBeenCalledTimes(1);
+                expect(await getLocal()).toMatchObject({unreadReplies: 2, unreadMentions: 1});
+            });
+
+            it('does not reconcile direct messages during a team-only sync', async () => {
+                await operator.handleChannel({
+                    channels: [TestHelper.fakeChannel({id: channelId, team_id: '', type: 'D', update_at: 1700000000000})],
+                    prepareRecordsOnly: false,
+                });
+                emptyLists();
+                await syncTeamThreads(serverUrl, teamId, {excludeDirect: true});
+                expect(mockClient.getThread).not.toHaveBeenCalled();
+                emptyLists();
+                jest.mocked(mockClient.getThread).mockResolvedValueOnce(read);
+                await syncTeamThreads(serverUrl, teamId);
+                expect(mockClient.getThread).toHaveBeenCalledTimes(1);
+                expect(await getLocal()).toMatchObject({unreadReplies: 0});
+            });
+
+            it('preserves the team-only filter across pages', async () => {
+                jest.mocked(mockClient.getThreads).mockResolvedValueOnce(response([unread])).mockResolvedValueOnce(response([]));
+                const result = await fetchThreads(serverUrl, teamId, {perPage: 1, unread: true, excludeDirect: true});
+                expect(result.error).toBeFalsy();
+                expect(jest.mocked(mockClient.getThreads).mock.calls.slice(-2).map((args) => args[10])).toEqual([true, true]);
+            });
+
+            it('does not overwrite a reply arriving during the lookup', async () => {
+                emptyLists();
+                jest.mocked(mockClient.getThread).mockImplementationOnce(async () => {
+                    const thread = (await getLocal())!;
+                    await operator.database.write(() => thread.update((row) => {
+                        row.lastReplyAt = 40;
+                        row.unreadReplies = 3;
+                    }));
+                    return read;
+                });
+                await syncTeamThreads(serverUrl, teamId);
+                expect(await getLocal()).toMatchObject({lastReplyAt: 40, unreadReplies: 3});
+            });
+        });
+
         it('syncThreadsIfNeeded - handle error', async () => {
             const result = await syncThreadsIfNeeded('foo', true, []);
             expect(result).toBeDefined();
